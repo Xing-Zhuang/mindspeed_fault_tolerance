@@ -135,6 +135,24 @@ def finish_param_sync(self, skip_next_bucket_dispatch: bool = False):
             else:
                 self.next_param_gather_bucket_group.start_param_sync()
 
+class _GlooAllReduceWork:
+    def __init__(self, work, cpu_tensor, dst_tensor):
+        self.work = work
+        self.cpu_tensor = cpu_tensor
+        self.dst_tensor = dst_tensor
+
+    def wait(self):
+        ret = self.work.wait()
+
+        with torch.no_grad():
+            self.dst_tensor.copy_(
+                self.cpu_tensor.to(
+                    device=self.dst_tensor.device,
+                    dtype=self.dst_tensor.dtype,
+                )
+            )
+
+        return ret
 
 # The patch is a temporary patch and can be removed once PTA supports the _coalescing_manager capability.
 def start_grad_sync(self):
@@ -145,7 +163,7 @@ def start_grad_sync(self):
     When ddp_config.overlap_grad_reduce is set to True, dispatches an asynchronous
     communication call. When ddp_config.overlap_grad_reduce is set to False, makes
     synchronous call.
-    """
+    """        
     assert (
         self.grad_reduce_handle is None
     ), 'Should not have multiple communication calls outstanding at once'
@@ -162,6 +180,7 @@ def start_grad_sync(self):
         if bucket.gradient_scaling_factor != 1.0:
             bucket.grad_data *= bucket.gradient_scaling_factor
 
+         
     # Decide reduce_op.
     reduce_op = torch.distributed.ReduceOp.SUM
     if self.ddp_config.average_in_collective:
@@ -172,6 +191,8 @@ def start_grad_sync(self):
         self.ddp_config.overlap_grad_reduce
         and self.ddp_config.num_distributed_optimizer_instances == 1
     )
+
+      
     if (
         self.ddp_config.num_distributed_optimizer_instances > 1
         and self.ddp_config.overlap_grad_reduce
@@ -186,12 +207,14 @@ def start_grad_sync(self):
         self.communication_stream.wait_stream(torch.cuda.default_stream())
     else:
         stream_context = nullcontext()
+ 
 
     if self.ddp_config.use_distributed_optimizer:
         communication_group = self.intra_distributed_optimizer_instance_group
     else:
         communication_group = self.data_parallel_group
 
+     
     # Coalesce communication kernels across buckets in the bucket group.
     self.grad_reduce_handle = []
     for bucket in self.buckets:
@@ -207,13 +230,47 @@ def start_grad_sync(self):
                 async_op=async_op,
             )
         else:
-            handle = torch.distributed.all_reduce(
-                bucket.grad_data,
-                op=reduce_op,
-                group=self.data_parallel_group,
-                async_op=async_op,
-            )
+            import os
+            if os.getenv("ENABLE_GLOO", "false").lower() == "true":
+                # Gloo 路径：bucket.grad_data CUDA/NPU -> CPU，并切断 autograd
+                with torch.no_grad():
+                    grad_data_cpu = bucket.grad_data.detach().contiguous().cpu()
+
+                handle_cpu = torch.distributed.all_reduce(
+                    grad_data_cpu,
+                    op=reduce_op,
+                    group=self.data_parallel_group,
+                    async_op=async_op,
+                )
+
+                if async_op:
+                    handle = _GlooAllReduceWork(
+                        handle_cpu,
+                        grad_data_cpu,
+                        bucket.grad_data,
+                    )
+                else:
+                    # async_op=False 时 all_reduce 已经同步完成，需要立刻拷回原 tensor
+                    with torch.no_grad():
+                        bucket.grad_data.copy_(
+                            grad_data_cpu.to(
+                                device=bucket.grad_data.device,
+                                dtype=bucket.grad_data.dtype,
+                            )
+                        )
+
+                    handle = None
+            else:
+                handle = torch.distributed.all_reduce(
+                    bucket.grad_data,
+                    op=reduce_op,
+                    group=self.data_parallel_group,
+                    async_op=async_op,
+                )
+
         self.grad_reduce_handle.append(handle)
+
+    
 
     # When enabling partial DP domain DistOpt, we need to All-Reduce across all partial domains
     if (

@@ -1,7 +1,9 @@
 # Copyright (c) 2025, Huawei Technologies Co., Ltd. All rights reserved.
 
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32
-
+import os
+import inspect
+import torch.distributed as dist
 
 def step(self):
     """
@@ -12,7 +14,9 @@ def step(self):
     if found_inf_flag:
         return False, None, None
 
+
     grad_norm = self.get_grad_norm()
+
 
     # Clip gradients.
     for optimizer in self.chained_optimizers:
@@ -34,5 +38,6 @@ def step(self):
         )
 
     update_successful = self.step_with_ready_grads()
+
 
     return update_successful, grad_norm, num_zeros_in_grad
